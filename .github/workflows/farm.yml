@@ -1,0 +1,90 @@
+# Zero-secret render farm.
+# This repository is public, so nothing readable ever lands here. A client pushes a branch farm/<job> with only its
+# one-time public key (request.json). The runner answers with its own one-time public key (runner.pub), both sides
+# derive the same key (X25519), the job bundle arrives encrypted (bundle.bin) and the results leave encrypted
+# (results.bin.*). No repository secrets are needed and the render output never reaches the public log.
+# Client: scripts/farm.mjs of the reel-styles skill.
+name: farm
+run-name: farm ${{ github.ref_name }}
+on:
+  push:
+    branches: ['farm/**']
+    paths: ['request.json']
+permissions:
+  contents: write
+concurrency:
+  group: ${{ github.ref }}
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BRANCH: ${{ github.ref_name }}
+      PLAYWRIGHT_DIR: ${{ github.workspace }}/.tools
+    steps:
+      - uses: actions/checkout@v4
+      - name: Handshake
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^farm/[a-z0-9-]{6,80}$ ]]
+          CLIENT=$(python3 -c "import json; print(json.load(open('request.json'))['client_key'])")
+          [[ "$CLIENT" =~ ^[A-Za-z0-9+/=]{40,120}$ ]]
+          umask 077
+          K="$RUNNER_TEMP/farm"; mkdir -p "$K"
+          openssl genpkey -algorithm X25519 -out "$K/runner.key"
+          openssl pkey -in "$K/runner.key" -pubout -outform DER | base64 -w0 > runner.pub
+          echo "$CLIENT" | base64 -d > "$K/client.der"
+          openssl pkey -pubin -inform DER -in "$K/client.der" -out "$K/client.pem"
+          openssl pkeyutl -derive -inkey "$K/runner.key" -peerkey "$K/client.pem" | openssl dgst -sha256 -r | cut -d' ' -f1 | tr -d '\n' > "$K/pass"
+          echo "::add-mask::$(cat "$K/pass")"
+          git config user.name "render-farm"
+          git config user.email "render-farm@users.noreply.github.com"
+          git add runner.pub
+          git commit -qm "runner key"
+          git push -q origin "HEAD:$BRANCH"
+      - name: Tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-numpy python3-scipy fonts-noto-color-emoji > /dev/null
+          mkdir -p "$PLAYWRIGHT_DIR" && cd "$PLAYWRIGHT_DIR" && npm init -y > /dev/null && npm i playwright --no-audit --no-fund > /dev/null
+          which google-chrome ffmpeg node && nproc
+      - name: Wait for the bundle
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 300); do
+            git pull -q --ff-only origin "$BRANCH" || true
+            [ -f bundle.bin ] && break
+            sleep 2
+          done
+          [ -f bundle.bin ]
+      - name: Render
+        id: render
+        run: |
+          set -uo pipefail
+          K="$RUNNER_TEMP/farm"; W="$RUNNER_TEMP/work"; mkdir -p "$W"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -pass "file:$K/pass" -in bundle.bin | tar xz -C "$W" --no-same-owner
+          cd "$W"
+          export FARM_THREADS="$(nproc)" CHROME_PATH=/usr/bin/google-chrome
+          # the job output can name the project, so it goes to a file that leaves encrypted, never to this log
+          timeout 100m bash ./job.sh > "$K/log.txt" 2>&1
+          CODE=$?
+          echo "job exit code: $CODE"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+      - name: Return results
+        if: always()
+        run: |
+          set -uo pipefail
+          K="$RUNNER_TEMP/farm"; W="$RUNNER_TEMP/work"
+          [ -f "$K/pass" ] || exit 0
+          mkdir -p "$W/out"; cp "$K/log.txt" "$W/out/farm-log.txt" 2>/dev/null || true
+          tar czf - -C "$W" out | openssl enc -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -pass "file:$K/pass" -out "$K/results.bin"
+          git pull -q --ff-only origin "$BRANCH" || true
+          git rm -q --cached --ignore-unmatch bundle.bin; rm -f bundle.bin
+          split -b 45m -d "$K/results.bin" results.bin.
+          echo "{\"code\": ${{ steps.render.outputs.code || 99 }}}" > done.json
+          git add results.bin.* done.json
+          git commit -qm "results"
+          git push -q origin "HEAD:$BRANCH"
+          rm -rf "$K"
+          [ "${{ steps.render.outputs.code || 99 }}" = "0" ]
