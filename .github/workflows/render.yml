@@ -1,0 +1,45 @@
+# This repository is public, so nothing private lives here: the skill and each project arrive in an encrypted-path
+# bundle and the results leave encrypted. Only the job id is visible.
+name: render
+run-name: render ${{ inputs.job }}
+on:
+  workflow_dispatch:
+    inputs:
+      job: {description: job id, required: true}
+      args: {description: render.mjs arguments, default: "video --calidad final --fps 30"}
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      JOB: ${{ inputs.job }}
+      ARGS: ${{ inputs.args }}
+      FARM_SECRET: ${{ secrets.FARM_SECRET }}
+      FARM_BASE: ${{ secrets.FARM_BASE }}
+      PLAYWRIGHT_DIR: ${{ github.workspace }}
+    steps:
+      - name: Check inputs
+        run: |
+          [[ "$JOB" =~ ^[a-z0-9-]{6,80}$ ]] && [[ "$ARGS" =~ ^[a-z0-9\ .-]{3,120}$ ]] && [ -n "$FARM_SECRET" ] && [ -n "$FARM_BASE" ]
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-numpy python3-scipy
+          npm i playwright --no-audit --no-fund
+          which google-chrome ffmpeg node && nproc
+      - name: Bundle
+        run: |
+          curl -fsS "$FARM_BASE/render-in/$FARM_SECRET/$JOB.tgz" -o job.tgz
+          mkdir bundle && tar xzf job.tgz -C bundle --no-same-owner && rm job.tgz
+      - name: Render
+        run: node bundle/skill/scripts/render.mjs "bundle/$JOB" $ARGS --hilos "$(nproc)"
+      - name: Seal results
+        run: tar czf - -C "bundle/$JOB" resultados | openssl enc -aes-256-cbc -pbkdf2 -pass env:FARM_SECRET -out resultados.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resultados
+          path: resultados.bin
+          retention-days: 2
+          if-no-files-found: error
