@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 120
     env:
       BRANCH: ${{ github.ref_name }}
-      PLAYWRIGHT_DIR: ${{ github.workspace }}/.tools
+      PLAYWRIGHT_DIR: ${{ github.workspace }}/farm-tools
     steps:
       - uses: actions/checkout@v4
       - name: Handshake
@@ -47,7 +47,11 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg python3-numpy python3-scipy fonts-noto-color-emoji > /dev/null
-          mkdir -p "$PLAYWRIGHT_DIR" && cd "$PLAYWRIGHT_DIR" && npm init -y > /dev/null && npm i playwright --no-audit --no-fund > /dev/null
+          mkdir -p "$PLAYWRIGHT_DIR"
+          cd "$PLAYWRIGHT_DIR"
+          echo '{"name":"farm-tools","private":true}' > package.json
+          npm i playwright --no-audit --no-fund > /dev/null
+          node -e "require('playwright')"
           which google-chrome ffmpeg node && nproc
       - name: Wait for the bundle
         run: |
@@ -61,7 +65,7 @@ jobs:
       - name: Render
         id: render
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           K="$RUNNER_TEMP/farm"; W="$RUNNER_TEMP/work"; mkdir -p "$W"
           openssl enc -d -aes-256-cbc -pbkdf2 -iter 10000 -md sha256 -pass "file:$K/pass" -in bundle.bin | tar xz -C "$W" --no-same-owner
           cd "$W"
@@ -74,7 +78,7 @@ jobs:
       - name: Return results
         if: always()
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           K="$RUNNER_TEMP/farm"; W="$RUNNER_TEMP/work"
           [ -f "$K/pass" ] || exit 0
           mkdir -p "$W/out"; cp "$K/log.txt" "$W/out/farm-log.txt" 2>/dev/null || true
